@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chunk Tuning Lab</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 0; background: #0b1020; color: #eef2ff; }
+    .wrap { max-width: 1400px; margin: 0 auto; padding: 24px; }
+    .top { display: grid; grid-template-columns: 420px 1fr; gap: 20px; align-items: start; }
+    .panel { background: #121933; border: 1px solid #24305e; border-radius: 14px; padding: 18px; }
+    h1, h2, h3 { margin-top: 0; }
+    label { display: block; margin-top: 12px; font-size: 14px; color: #c7d2fe; }
+    input, select, textarea, button { width: 100%; box-sizing: border-box; margin-top: 6px; padding: 10px 12px; border-radius: 10px; border: 1px solid #324173; background: #0f1630; color: #eef2ff; }
+    button { background: #3b82f6; border: none; font-weight: bold; cursor: pointer; }
+    button:hover { opacity: 0.95; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .checks label { display: flex; align-items: center; gap: 10px; }
+    .checks input { width: auto; margin: 0; }
+    .summary-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    .stat { background: #0f1630; border: 1px solid #27345f; padding: 12px; border-radius: 10px; }
+    .stat .v { font-size: 24px; font-weight: bold; margin-top: 6px; }
+    .results { margin-top: 20px; display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    .scroll { max-height: 70vh; overflow: auto; }
+    .card { background: #0f1630; border: 1px solid #25325a; border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+    .meta { font-size: 12px; color: #a5b4fc; margin-bottom: 8px; }
+    .notes { margin-top: 8px; color: #fcd34d; font-size: 12px; }
+    .small { font-size: 12px; color: #b8c0e4; }
+    .mono { white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; line-height: 1.45; }
+    .hidden { display: none; }
+    @media (max-width: 1100px) {
+      .top, .results { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Chunk Tuning Lab</h1>
+    <p class="small">Upload a folder, a zip, or multiple files. Test chunk strategies, inspect raw extracted blocks, see chunk boundaries, and check retrieval quality before copying the final chunking code into your main project.</p>
+
+    <div class="top">
+      <div class="panel">
+        <form id="labForm">
+          <label>Upload files or a whole folder</label>
+          <input type="file" id="files" name="files" multiple webkitdirectory directory />
+
+          <label>Or upload a zip if browser folder upload is awkward</label>
+          <input type="file" id="zipFiles" name="files" multiple accept=".zip,.pdf,.docx,.txt,.md,.csv" />
+
+          <label>Chunk strategy</label>
+          <select name="strategy">
+            <option value="hybrid" selected>Hybrid</option>
+            <option value="heading">Heading-aware</option>
+            <option value="paragraph">Paragraph</option>
+            <option value="sentence">Sentence</option>
+            <option value="fixed">Fixed-size</option>
+          </select>
+
+          <div class="row">
+            <div>
+              <label>Chunk size</label>
+              <input type="number" name="chunk_size" value="120" min="20" max="1000" />
+            </div>
+            <div>
+              <label>Overlap</label>
+              <input type="number" name="overlap" value="1" min="0" max="200" />
+            </div>
+          </div>
+
+          <label>Query to test retrieval</label>
+          <textarea name="query" rows="4" placeholder="Example: Who is responsible for design and statutory compliance?"></textarea>
+
+          <div class="checks">
+            <label><input type="checkbox" name="ocr_on_low_text" checked /> Use OCR for very low-text PDF pages</label>
+            <label><input type="checkbox" name="force_ocr" /> Force OCR on all PDF pages</label>
+          </div>
+
+          <button type="submit">Run lab</button>
+        </form>
+      </div>
+
+      <div class="panel" id="summaryPanel">
+        <h2>Session summary</h2>
+        <div class="summary-grid" id="summaryGrid"></div>
+        <div id="fileSummary" style="margin-top:16px"></div>
+      </div>
+    </div>
+
+    <div class="results hidden" id="results">
+      <div class="panel">
+        <h2>Extracted source blocks</h2>
+        <p class="small">This is what the system sees before chunking. If extraction is bad here, chunking will be bad later.</p>
+        <div class="scroll" id="blocks"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Created chunks</h2>
+        <p class="small">Inspect chunk boundaries. Good chunk = meaningful, self-contained, and not cut at the wrong place.</p>
+        <div class="scroll" id="chunks"></div>
+      </div>
+    </div>
+
+    <div class="panel hidden" id="retrievalPanel" style="margin-top:20px;">
+      <h2>Retrieval ranking</h2>
+      <p class="small">This shows which chunks your query would actually pull back.</p>
+      <div id="retrieval"></div>
+    </div>
+  </div>
+
+  <script>
+    const form = document.getElementById('labForm');
+    const results = document.getElementById('results');
+    const retrievalPanel = document.getElementById('retrievalPanel');
+
+    function el(tag, className, html) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (html !== undefined) node.innerHTML = html;
+      return node;
+    }
+
+    function renderSummary(summary, extraction) {
+      const grid = document.getElementById('summaryGrid');
+      grid.innerHTML = '';
+      const stats = [
+        ['Files found', summary.files_found],
+        ['Source blocks', summary.source_blocks],
+        ['Chunks created', summary.chunks_created],
+        ['Strategy', summary.strategy],
+        ['Chunk size', summary.chunk_size],
+        ['Overlap', summary.overlap],
+      ];
+      for (const [k, v] of stats) {
+        const card = el('div', 'stat');
+        card.appendChild(el('div', 'small', k));
+        card.appendChild(el('div', 'v', String(v)));
+        grid.appendChild(card);
+      }
+
+      const fileSummary = document.getElementById('fileSummary');
+      fileSummary.innerHTML = '<h3>Per-file extraction</h3>';
+      extraction.forEach(item => {
+        const card = el('div', 'card');
+        card.innerHTML = `<div><strong>${item.relative_path}</strong></div>
+          <div class="meta">blocks=${item.block_count} | ocr_blocks=${item.ocr_blocks} | pages=${(item.pages || []).join(', ') || '-'}</div>`;
+        fileSummary.appendChild(card);
+      });
+    }
+
+    function renderBlocks(blocks) {
+      const root = document.getElementById('blocks');
+      root.innerHTML = '';
+      blocks.forEach(b => {
+        const card = el('div', 'card');
+        card.innerHTML = `<div><strong>Block ${b.block_index}</strong> — ${b.file_name}</div>
+          <div class="meta">page=${b.page ?? '-'} | heading=${b.heading ?? '-'} | tokens=${b.token_count} | type=${b.block_type} | ocr=${b.used_ocr}</div>
+          <div class="mono">${escapeHtml(b.text)}</div>`;
+        root.appendChild(card);
+      });
+    }
+
+    function renderChunks(chunks) {
+      const root = document.getElementById('chunks');
+      root.innerHTML = '';
+      chunks.forEach(c => {
+        const card = el('div', 'card');
+        const notes = (c.quality_notes || []).map(n => `<div>• ${escapeHtml(n)}</div>`).join('');
+        card.innerHTML = `<div><strong>Chunk ${c.chunk_id}</strong> — ${c.file_name}</div>
+          <div class="meta">strategy=${c.strategy} | heading=${c.heading ?? '-'} | pages=${(c.pages || []).join(', ') || '-'} | blocks=${c.start_block}-${c.end_block} | tokens=${c.token_count}</div>
+          <div class="mono">${escapeHtml(c.text)}</div>
+          <div class="notes">${notes || ''}</div>`;
+        root.appendChild(card);
+      });
+    }
+
+    function renderRetrieval(items) {
+      const root = document.getElementById('retrieval');
+      root.innerHTML = '';
+      if (!items || !items.length) {
+        retrievalPanel.classList.add('hidden');
+        return;
+      }
+      retrievalPanel.classList.remove('hidden');
+      items.forEach(item => {
+        const card = el('div', 'card');
+        card.innerHTML = `<div><strong>Score ${item.score}</strong> — Chunk ${item.chunk_id}</div>
+          <div class="meta">${item.file_name} | heading=${item.heading ?? '-'} | pages=${(item.pages || []).join(', ') || '-'}</div>
+          <div class="mono">${escapeHtml(item.text)}</div>`;
+        root.appendChild(card);
+      });
+    }
+
+    function escapeHtml(text) {
+      return (text || '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;');
+    }
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData();
+      const mainFiles = document.getElementById('files').files;
+      const zipFiles = document.getElementById('zipFiles').files;
+
+      if (mainFiles.length) {
+        for (const f of mainFiles) fd.append('files', f, f.webkitRelativePath || f.name);
+      }
+      if (zipFiles.length) {
+        for (const f of zipFiles) fd.append('files', f, f.name);
+      }
+
+      const raw = new FormData(form);
+      for (const [k, v] of raw.entries()) {
+        if (k !== 'files') fd.append(k, v);
+      }
+
+      const btn = form.querySelector('button');
+      btn.disabled = true;
+      btn.textContent = 'Running...';
+
+      try {
+        const res = await fetch('/api/analyze', { method: 'POST', body: fd });
+        const data = await res.json();
+        renderSummary(data.summary, data.extraction);
+        renderBlocks(data.blocks);
+        renderChunks(data.chunks);
+        renderRetrieval(data.retrieval);
+        results.classList.remove('hidden');
+      } catch (err) {
+        alert('Lab run failed. Check console.');
+        console.error(err);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Run lab';
+      }
+    });
+  </script>
+</body>
+</html>
